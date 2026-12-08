@@ -15,6 +15,7 @@ use chrono::{DateTime, Duration, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use super::charge_energy::apply_vehicle_energy;
 use super::cost::recompute_charge_session_cost;
 
 /// Power at or above this counts as charging. Level 1 charging is ~1.4 kW, so
@@ -611,7 +612,8 @@ pub async fn trim_session_to_charging_window(pool: &PgPool, session_id: Uuid) ->
         // A session trimmed before but never marked checked was not repriced
         // after its trim; price it before marking it.
         let trimmed_before = row.detected_started_at.is_some() || row.detected_ended_at.is_some();
-        if trimmed_before && row.charging_window_checked_at.is_none() {
+        let energy_changed = apply_vehicle_energy(pool, session_id).await?;
+        if energy_changed || (trimmed_before && row.charging_window_checked_at.is_none()) {
             recompute_charge_session_cost(pool, session_id).await?;
         }
         mark_checked(pool, session_id).await?;
@@ -712,6 +714,9 @@ pub async fn trim_session_to_charging_window(pool: &PgPool, session_id: Uuid) ->
         trimmed_end_seconds = (ended_at - window.ended_at).num_seconds(),
         "charge session trimmed to active charging"
     );
+    // The trim above re-estimates energy from battery level; the vehicle's own
+    // totals, when recorded, replace that estimate before pricing.
+    apply_vehicle_energy(pool, session_id).await?;
     // Marked checked only once it is priced, so a failed repricing is retried.
     recompute_charge_session_cost(pool, session_id).await?;
     mark_checked(pool, session_id).await?;
